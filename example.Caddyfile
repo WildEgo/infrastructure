@@ -1,0 +1,79 @@
+{
+	order authenticate before respond
+
+	security {
+		oauth identity provider generic {
+			delay_start 3
+			realm generic
+			driver generic
+
+			client_id {$POCKET_ID_CLIENT_ID}
+			client_secret {$POCKET_ID_CLIENT_SECRET}
+
+			scopes openid email profile groups
+
+			base_auth_url {$POCKET_ID_URL}
+			metadata_url {$POCKET_ID_URL}/.well-known/openid-configuration
+		}
+
+		authentication portal auth-portal {
+			crypto default token lifetime 86400
+			enable identity provider generic
+
+			cookie insecure off
+			cookie domain .{$PARENT_DOMAIN}
+
+			trust login redirect uri domain suffix {$PARENT_DOMAIN} path prefix /
+
+			transform user {
+				match realm generic
+				action add role user
+			}
+		}
+
+		authorization policy auth-policy {
+			set auth url https://{$AUTH_DOMAIN}/caddy-security/oauth2/generic
+			allow roles user
+			inject headers with claims
+		}
+	}
+}
+
+# Pocket ID + central Caddy Security portal
+{$AUTH_DOMAIN} {
+	route {
+		@security path /caddy-security/*
+
+		handle @security {
+			authenticate with auth-portal
+		}
+
+		handle {
+			reverse_proxy {$POCKET_ID_UPSTREAM}
+		}
+	}
+}
+
+# Food
+{$FOOD_DOMAIN} {
+	route {
+		authorize with auth-policy
+		reverse_proxy {$FOOD_UPSTREAM}
+	}
+}
+
+# Pharma
+{$PHARMA_DOMAIN} {
+	route {
+		authorize with auth-policy
+		reverse_proxy {$PHARMA_UPSTREAM}
+	}
+}
+
+# Exercise
+{$EXERCISE_DOMAIN} {
+	route {
+		authorize with auth-policy
+		reverse_proxy {$EXERCISE_UPSTREAM}
+	}
+}

@@ -1,0 +1,199 @@
+# Deployment for the hypertr0phy catalogue stack.
+#
+#   cp .env.example .env    # fill in the domains and the Pocket ID client secret
+#   docker compose up -d --build
+#
+# Caddy terminates TLS for every host, protects food/pharma with caddy-security
+# and forwards unauthenticated users to Pocket ID for the actual login. The two
+# APIs stay on the compose network only — nothing but Caddy is published.
+#
+# Both APIs are built from their repositories next to this one (../food-db and
+# ../pharma-db), so `--build` picks up local changes.
+#
+# Pocket ID needs ENCRYPTION_KEY once (openssl rand -base64 32); changing it
+# afterwards invalidates the existing sessions and client secrets.
+#
+# Off-site backups of both SQLite catalogues (profile `backup`, so a plain `up`
+# leaves them out). Litestream replicates to every destination in
+# LITESTREAM_DESTINATIONS that has credentials in .env; with none configured
+# both replicators idle instead of failing:
+#   docker compose --profile backup up -d
+#   docker compose logs -f litestream-food litestream-pharma
+# Restore one database from a destination (stop the API first, or it keeps
+# writing; --no-deps keeps `run` from starting the API again):
+#   docker compose stop food
+#   docker compose --profile backup run --rm --no-deps litestream-food restore filebase
+#   docker compose start food
+name: hypertr0phy
+
+services:
+  pocket-id:
+    image: ghcr.io/pocket-id/pocket-id:v1
+    restart: unless-stopped
+    environment:
+      APP_URL: ${POCKET_ID_URL:?POCKET_ID_URL is required}
+      ENCRYPTION_KEY: ${POCKET_ID_ENCRYPTION_KEY:?POCKET_ID_ENCRYPTION_KEY is required}
+      # Caddy is the only way in; it sets the client IP headers.
+      TRUST_PROXY: "true"
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+    volumes:
+      - pocket-id-data:/app/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:1411/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  food:
+    image: ghcr.io/wildego/food-db:latest
+    restart: unless-stopped
+    environment:
+      USDA_API_KEY: ${USDA_API_KEY:-}
+      RUST_LOG: ${FOOD_RUST_LOG:-warn,food_db=info,tower_http=info}
+    volumes:
+      - food-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  pharma:
+    image: ghcr.io/wildego/pharma-db:latest
+    restart: unless-stopped
+    environment:
+      PORT: "8083"
+      DATABASE_URL: sqlite:///data/pharma.db?mode=rwc
+      RUST_LOG: ${PHARMA_RUST_LOG:-warn,pharma_db=info,tower_http=info}
+    volumes:
+      - pharma-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Replicates /data/nutrition.db to each configured bucket. Litestream keeps
+  # one replica per database, so every destination runs as its own process
+  # inside the container (see ../food-db/docker/litestream-entrypoint.sh).
+  litestream-food:
+    profiles: ["backup"]
+    image: litestream/litestream:0.5
+    restart: unless-stopped
+    depends_on:
+      food:
+        condition: service_healthy
+    # Same uid as the API, so it can read the WAL and checkpoint the database.
+    user: "10001:10001"
+    entrypoint: ["/bin/bash", "/opt/food-db/litestream-entrypoint.sh"]
+    volumes:
+      - food-data:/data
+      - ../food-db/docker:/opt/food-db:ro
+    environment:
+      DB_PATH: /data/nutrition.db
+      LITESTREAM_PATH: nutrition.db
+      LITESTREAM_DESTINATIONS: ${LITESTREAM_DESTINATIONS:-tigris filebase supabase}
+      TIGRIS_ACCESS_KEY_ID: ${TIGRIS_ACCESS_KEY_ID:-}
+      TIGRIS_SECRET_ACCESS_KEY: ${TIGRIS_SECRET_ACCESS_KEY:-}
+      TIGRIS_BUCKET: ${TIGRIS_BUCKET:-}
+      TIGRIS_ENDPOINT: ${TIGRIS_ENDPOINT:-}
+      TIGRIS_REGION: ${TIGRIS_REGION:-}
+      FILEBASE_ACCESS_KEY_ID: ${FILEBASE_ACCESS_KEY_ID:-}
+      FILEBASE_SECRET_ACCESS_KEY: ${FILEBASE_SECRET_ACCESS_KEY:-}
+      FILEBASE_BUCKET: ${FILEBASE_BUCKET:-}
+      FILEBASE_ENDPOINT: ${FILEBASE_ENDPOINT:-}
+      FILEBASE_REGION: ${FILEBASE_REGION:-}
+      SUPABASE_ACCESS_KEY_ID: ${SUPABASE_ACCESS_KEY_ID:-}
+      SUPABASE_SECRET_ACCESS_KEY: ${SUPABASE_SECRET_ACCESS_KEY:-}
+      SUPABASE_BUCKET: ${SUPABASE_BUCKET:-}
+      SUPABASE_ENDPOINT: ${SUPABASE_ENDPOINT:-}
+      SUPABASE_REGION: ${SUPABASE_REGION:-}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Same for /data/pharma.db (../pharma-db/docker/litestream-entrypoint.sh).
+  litestream-pharma:
+    profiles: ["backup"]
+    image: litestream/litestream:0.5
+    restart: unless-stopped
+    depends_on:
+      pharma:
+        condition: service_healthy
+    user: "10001:10001"
+    entrypoint: ["/bin/bash", "/opt/pharma-db/litestream-entrypoint.sh"]
+    volumes:
+      - pharma-data:/data
+      - ../pharma-db/docker:/opt/pharma-db:ro
+    environment:
+      DB_PATH: /data/pharma.db
+      LITESTREAM_PATH: pharma.db
+      LITESTREAM_DESTINATIONS: ${LITESTREAM_DESTINATIONS:-tigris filebase supabase}
+      TIGRIS_ACCESS_KEY_ID: ${TIGRIS_ACCESS_KEY_ID:-}
+      TIGRIS_SECRET_ACCESS_KEY: ${TIGRIS_SECRET_ACCESS_KEY:-}
+      TIGRIS_BUCKET: ${TIGRIS_BUCKET:-}
+      TIGRIS_ENDPOINT: ${TIGRIS_ENDPOINT:-}
+      TIGRIS_REGION: ${TIGRIS_REGION:-}
+      FILEBASE_ACCESS_KEY_ID: ${FILEBASE_ACCESS_KEY_ID:-}
+      FILEBASE_SECRET_ACCESS_KEY: ${FILEBASE_SECRET_ACCESS_KEY:-}
+      FILEBASE_BUCKET: ${FILEBASE_BUCKET:-}
+      FILEBASE_ENDPOINT: ${FILEBASE_ENDPOINT:-}
+      FILEBASE_REGION: ${FILEBASE_REGION:-}
+      SUPABASE_ACCESS_KEY_ID: ${SUPABASE_ACCESS_KEY_ID:-}
+      SUPABASE_SECRET_ACCESS_KEY: ${SUPABASE_SECRET_ACCESS_KEY:-}
+      SUPABASE_BUCKET: ${SUPABASE_BUCKET:-}
+      SUPABASE_ENDPOINT: ${SUPABASE_ENDPOINT:-}
+      SUPABASE_REGION: ${SUPABASE_REGION:-}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: ghcr.io/wildego/caddy:latest
+    restart: unless-stopped
+    depends_on:
+      - pocket-id
+      - food
+      - pharma
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      PARENT_DOMAIN: ${PARENT_DOMAIN:?PARENT_DOMAIN is required}
+      AUTH_DOMAIN: ${AUTH_DOMAIN:?AUTH_DOMAIN is required}
+      POCKET_ID_URL: ${POCKET_ID_URL:?POCKET_ID_URL is required}
+      POCKET_ID_CLIENT_ID: ${POCKET_ID_CLIENT_ID:?POCKET_ID_CLIENT_ID is required}
+      POCKET_ID_CLIENT_SECRET: ${POCKET_ID_CLIENT_SECRET:?POCKET_ID_CLIENT_SECRET is required}
+      POCKET_ID_UPSTREAM: ${POCKET_ID_UPSTREAM:-pocket-id:1411}
+      FOOD_DOMAIN: ${FOOD_DOMAIN:?FOOD_DOMAIN is required}
+      FOOD_UPSTREAM: ${FOOD_UPSTREAM:-food:8082}
+      PHARMA_DOMAIN: ${PHARMA_DOMAIN:?PHARMA_DOMAIN is required}
+      PHARMA_UPSTREAM: ${PHARMA_UPSTREAM:-pharma:8083}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  pocket-id-data:
+  food-data:
+  pharma-data:
+  caddy-data:
+  caddy-config:
