@@ -181,6 +181,8 @@ services:
       FOOD_UPSTREAM: ${FOOD_UPSTREAM:-food:8082}
       PHARMA_DOMAIN: ${PHARMA_DOMAIN:?PHARMA_DOMAIN is required}
       PHARMA_UPSTREAM: ${PHARMA_UPSTREAM:-pharma:8083}
+      EXERCISE_DOMAIN: ${EXERCISE_DOMAIN:?EXERCISE_DOMAIN is required}
+      EXERCISE_UPSTREAM: ${EXERCISE_UPSTREAM:-exercise:8084}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
