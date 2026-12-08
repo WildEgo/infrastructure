@@ -3,22 +3,25 @@
 #   cp .env.example .env    # fill in the domains and the Pocket ID client secret
 #   docker compose up -d --build
 #
-# Caddy terminates TLS for every host, protects food/pharma with caddy-security
-# and forwards unauthenticated users to Pocket ID for the actual login. The two
-# APIs stay on the compose network only — nothing but Caddy is published.
+# Caddy terminates TLS for every host and runs the caddy-security portal on the
+# auth host, where users log in with Pocket ID. The API hosts accept an optional
+# Pocket ID access token as `Authorization: Bearer`: Caddy verifies it against
+# the pinned public key and passes the identity on in Remote-* headers. Requests
+# without a valid token are served anonymously instead of redirected. The APIs
+# stay on the compose network only — nothing but Caddy is published.
 #
-# Both APIs are built from their repositories next to this one (../food-db and
-# ../pharma-db), so `--build` picks up local changes.
+# The APIs are built from their repositories next to this one (../food-db,
+# ../pharma-db and ../exercise-db), so `--build` picks up local changes.
 #
 # Pocket ID needs ENCRYPTION_KEY once (openssl rand -base64 32); changing it
 # afterwards invalidates the existing sessions and client secrets.
 #
-# Off-site backups of both SQLite catalogues (profile `backup`, so a plain `up`
-# leaves them out). Litestream replicates to every destination in
+# Off-site backups of every SQLite catalogue (profile `backup`, so a plain
+# `up` leaves them out). Litestream replicates to every destination in
 # LITESTREAM_DESTINATIONS that has credentials in .env; with none configured
-# both replicators idle instead of failing:
+# the replicators idle instead of failing:
 #   docker compose --profile backup up -d
-#   docker compose logs -f litestream-food litestream-pharma
+#   docker compose logs -f litestream-food litestream-pharma litestream-exercise
 # Restore one database from a destination (stop the API first, or it keeps
 # writing; --no-deps keeps `run` from starting the API again):
 #   docker compose stop food
@@ -28,7 +31,10 @@ name: hypertr0phy
 
 services:
   pocket-id:
-    image: ghcr.io/pocket-id/pocket-id:v1
+    # Stable v2. Access tokens still carry no profile claims — the claim mapping
+    # policy that would add them is unreleased, and the `next` build that has it
+    # does not start. See "Claims in the access token" in README.md.
+    image: ghcr.io/pocket-id/pocket-id:v2
     restart: unless-stopped
     environment:
       APP_URL: ${POCKET_ID_URL:?POCKET_ID_URL is required}
@@ -74,6 +80,21 @@ services:
       RUST_LOG: ${PHARMA_RUST_LOG:-warn,pharma_db=info,tower_http=info}
     volumes:
       - pharma-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  exercise:
+    image: ghcr.io/wildego/exercise-db:latest
+    restart: unless-stopped
+    environment:
+      PORT: "8084"
+      DATABASE_URL: sqlite:///data/exercise.db?mode=rwc
+      RUST_LOG: ${EXERCISE_RUST_LOG:-warn,exercise_db=info,tower_http=info}
+    volumes:
+      - exercise-data:/data
     logging:
       driver: json-file
       options:
@@ -159,6 +180,44 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Same for /data/exercise.db (../exercise-db/docker/litestream-entrypoint.sh).
+  litestream-exercise:
+    profiles: ["backup"]
+    image: litestream/litestream:0.5
+    restart: unless-stopped
+    depends_on:
+      exercise:
+        condition: service_healthy
+    user: "10001:10001"
+    entrypoint: ["/bin/bash", "/opt/exercise-db/litestream-entrypoint.sh"]
+    volumes:
+      - exercise-data:/data
+      - ../exercise-db/docker:/opt/exercise-db:ro
+    environment:
+      DB_PATH: /data/exercise.db
+      LITESTREAM_PATH: exercise.db
+      LITESTREAM_DESTINATIONS: ${LITESTREAM_DESTINATIONS:-tigris filebase supabase}
+      TIGRIS_ACCESS_KEY_ID: ${TIGRIS_ACCESS_KEY_ID:-}
+      TIGRIS_SECRET_ACCESS_KEY: ${TIGRIS_SECRET_ACCESS_KEY:-}
+      TIGRIS_BUCKET: ${TIGRIS_BUCKET:-}
+      TIGRIS_ENDPOINT: ${TIGRIS_ENDPOINT:-}
+      TIGRIS_REGION: ${TIGRIS_REGION:-}
+      FILEBASE_ACCESS_KEY_ID: ${FILEBASE_ACCESS_KEY_ID:-}
+      FILEBASE_SECRET_ACCESS_KEY: ${FILEBASE_SECRET_ACCESS_KEY:-}
+      FILEBASE_BUCKET: ${FILEBASE_BUCKET:-}
+      FILEBASE_ENDPOINT: ${FILEBASE_ENDPOINT:-}
+      FILEBASE_REGION: ${FILEBASE_REGION:-}
+      SUPABASE_ACCESS_KEY_ID: ${SUPABASE_ACCESS_KEY_ID:-}
+      SUPABASE_SECRET_ACCESS_KEY: ${SUPABASE_SECRET_ACCESS_KEY:-}
+      SUPABASE_BUCKET: ${SUPABASE_BUCKET:-}
+      SUPABASE_ENDPOINT: ${SUPABASE_ENDPOINT:-}
+      SUPABASE_REGION: ${SUPABASE_REGION:-}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   caddy:
     image: ghcr.io/wildego/caddy:latest
     restart: unless-stopped
@@ -166,6 +225,7 @@ services:
       - pocket-id
       - food
       - pharma
+      - exercise
     ports:
       - "80:80"
       - "443:443"
@@ -185,6 +245,9 @@ services:
       EXERCISE_UPSTREAM: ${EXERCISE_UPSTREAM:-exercise:8084}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Pocket ID's token signing key, so Caddy can verify bearer tokens
+      # offline (`openssl` form, taken from /.well-known/jwks.json).
+      - ./pocket-id.pub.pem:/etc/caddy/pocket-id.pub.pem:ro
       - caddy-data:/data
       - caddy-config:/config
     logging:
@@ -197,5 +260,6 @@ volumes:
   pocket-id-data:
   food-data:
   pharma-data:
+  exercise-data:
   caddy-data:
   caddy-config:

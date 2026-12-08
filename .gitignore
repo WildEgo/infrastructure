@@ -1,3 +1,5 @@
 .env
 !.env.*
 Caddyfile
+# Generated from Pocket ID's JWKS during installation (see README.md).
+pocket-id.pub.pem

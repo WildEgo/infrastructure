@@ -2,8 +2,13 @@
 	order authenticate before respond
 
 	security {
+		# ====================================================
+		# Pocket ID OIDC identity provider
+		# ====================================================
+
 		oauth identity provider generic {
 			delay_start 3
+
 			realm generic
 			driver generic
 
@@ -14,10 +19,21 @@
 
 			base_auth_url {$POCKET_ID_URL}
 			metadata_url {$POCKET_ID_URL}/.well-known/openid-configuration
+
+			# Retrieve profile claims from Pocket ID.
+			user_info_fields email name display_name preferred_username groups
+
+			# Map Pocket ID groups into AuthCrunch roles.
+			user_info_roles_field_name groups
 		}
+
+		# ====================================================
+		# Central authentication portal
+		# ====================================================
 
 		authentication portal auth-portal {
 			crypto default token lifetime 86400
+
 			enable identity provider generic
 
 			cookie insecure off
@@ -31,19 +47,42 @@
 			}
 		}
 
-		authorization policy auth-policy {
-			set auth url https://{$AUTH_DOMAIN}/caddy-security/oauth2/generic
-			allow roles user
-			inject headers with claims
+		# ====================================================
+		# Authorization policy for the API hosts
+		# ====================================================
+
+		authorization policy api-policy {
+			# Access tokens are signed by Pocket ID. Verify them offline
+			# against the pinned public key; the APIs never redirect.
+			crypto key verify from file /etc/caddy/pocket-id.pub.pem
+
+			# Only an Authorization: Bearer token counts here.
+			validate bearer header
+
+			# Inject the verified identity.
+			inject header "Remote-User" from "preferred_username"
+			inject header "Remote-Email" from "email"
+			inject header "Remote-Name" from "name"
+			inject header "Remote-Groups" from roles
+
+			# Any token this Pocket ID instance signed is accepted;
+			# the APIs enforce which groups may write.
+			acl rule {
+				match issuer {$POCKET_ID_URL}
+				allow stop
+			}
+			acl default deny
 		}
 	}
 }
 
+# ============================================================
 # Pocket ID + central Caddy Security portal
+# ============================================================
+
 {$AUTH_DOMAIN} {
 	route {
 		@security path /caddy-security/*
-
 		handle @security {
 			authenticate with auth-portal
 		}
@@ -54,26 +93,93 @@
 	}
 }
 
-# Food
+# ============================================================
+# Internal authorization endpoint
+# Loopback only, never publicly exposed.
+# ============================================================
+
+http://127.0.0.1:9091 {
+	bind 127.0.0.1
+
+	route {
+		authorize with api-policy
+
+		header Remote-User "{http.request.header.Remote-User}"
+		header Remote-Email "{http.request.header.Remote-Email}"
+		header Remote-Name "{http.request.header.Remote-Name}"
+		header Remote-Groups "{http.request.header.Remote-Groups}"
+
+		# Pocket ID access tokens only carry sub/iss/aud/type unless the
+		# client's claim mapping policy adds the profile claims to them. When
+		# the claims are missing, caddy-security still accepts the token and
+		# reports its default "anonymous, guest" role, which would reach the
+		# API as a logged-in guest. Only a token that names a user counts as
+		# authenticated; anything else is served anonymously.
+		@anonymous not header Remote-User *
+		respond @anonymous 401
+
+		respond 204
+	}
+}
+
+# ============================================================
+# Optional authentication
+# The API is reached from inside the authorization response, so a
+# failed check (a redirect to the portal) never reaches the client.
+# ============================================================
+
+(optional_auth) {
+	route {
+		# Never trust identity headers from the client.
+		request_header -Remote-*
+
+		reverse_proxy 127.0.0.1:9091 {
+			method GET
+			rewrite /
+
+			header_up Host {upstream_hostport}
+			header_up X-Forwarded-Method {method}
+			header_up X-Forwarded-Uri {uri}
+
+			@ok status 2xx
+
+			# Authorized: pass the verified identity on.
+			handle_response @ok {
+				request_header Remote-User {rp.header.Remote-User}
+				request_header Remote-Email {rp.header.Remote-Email}
+				request_header Remote-Name {rp.header.Remote-Name}
+				request_header Remote-Groups {rp.header.Remote-Groups}
+
+				reverse_proxy {args[0]} {
+					# Do not expose the original client bearer token.
+					header_up -Authorization
+				}
+			}
+
+			# No valid token: serve the request anonymously.
+			handle_response {
+				request_header -Remote-*
+
+				reverse_proxy {args[0]} {
+					header_up -Authorization
+				}
+			}
+		}
+	}
+}
+
+# ============================================================
+# Applications
+# ============================================================
+
 {$FOOD_DOMAIN} {
-	route {
-		authorize with auth-policy
-		reverse_proxy {$FOOD_UPSTREAM}
-	}
+	import optional_auth {$FOOD_UPSTREAM}
 }
 
-# Pharma
 {$PHARMA_DOMAIN} {
-	route {
-		authorize with auth-policy
-		reverse_proxy {$PHARMA_UPSTREAM}
-	}
+	import optional_auth {$PHARMA_UPSTREAM}
 }
 
-# Exercise
 {$EXERCISE_DOMAIN} {
-	route {
-		authorize with auth-policy
-		reverse_proxy {$EXERCISE_UPSTREAM}
-	}
+	import optional_auth {$EXERCISE_UPSTREAM}
 }
